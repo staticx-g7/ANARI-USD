@@ -50,7 +50,12 @@ enum class ZmqMessageType : uint32_t
     RESP_PROPERTY = 401,
 
     REQ_SCENE_SNAPSHOT = 500,
-    RESP_SCENE_SNAPSHOT = 501
+    RESP_SCENE_SNAPSHOT = 501,
+
+    AUTH_INIT = 600,
+    AUTH_CHALLENGE = 601,
+    AUTH_RESPONSE = 602,
+    AUTH_RESULT = 603
 };
 
 enum class ZmqSceneChangeType : int32_t
@@ -670,6 +675,106 @@ struct ZmqSceneUpdate
     }
 };
 
+// Password handshake (client -> broker -> client -> broker -> client).
+// The password itself never crosses the wire: the client proves knowledge
+// with HMAC-SHA256(password, nonce) over a broker-generated challenge.
+
+struct ZmqAuthInit
+{
+    uint32_t magic;
+    uint32_t message_type;
+    uint32_t protocol_version;
+    char session_id[64];
+    char username[64];
+
+    ZmqAuthInit()
+    {
+        memset(this, 0, sizeof(ZmqAuthInit));
+        magic = ANARI_USD_MAGIC;
+        message_type = static_cast<uint32_t>(ZmqMessageType::AUTH_INIT);
+        protocol_version = ANARI_USD_PROTOCOL_VERSION;
+    }
+
+    void setSessionId(const std::string& id)
+    {
+        memset(session_id, 0, sizeof(session_id));
+        const size_t copyLen = std::min(id.size(), sizeof(session_id) - 1);
+        memcpy(session_id, id.c_str(), copyLen);
+    }
+
+    std::string getSessionId() const
+    {
+        return std::string(session_id, strnlen(session_id, sizeof(session_id)));
+    }
+
+    void setUsername(const std::string& name)
+    {
+        memset(username, 0, sizeof(username));
+        const size_t copyLen = std::min(name.size(), sizeof(username) - 1);
+        memcpy(username, name.c_str(), copyLen);
+    }
+
+    std::string getUsername() const
+    {
+        return std::string(username, strnlen(username, sizeof(username)));
+    }
+};
+
+struct ZmqAuthChallenge
+{
+    uint32_t magic;
+    uint32_t message_type;
+    uint8_t nonce[32];
+
+    ZmqAuthChallenge()
+    {
+        memset(this, 0, sizeof(ZmqAuthChallenge));
+        magic = ANARI_USD_MAGIC;
+        message_type = static_cast<uint32_t>(ZmqMessageType::AUTH_CHALLENGE);
+    }
+};
+
+struct ZmqAuthResponse
+{
+    uint32_t magic;
+    uint32_t message_type;
+    uint8_t digest[32];
+
+    ZmqAuthResponse()
+    {
+        memset(this, 0, sizeof(ZmqAuthResponse));
+        magic = ANARI_USD_MAGIC;
+        message_type = static_cast<uint32_t>(ZmqMessageType::AUTH_RESPONSE);
+    }
+};
+
+struct ZmqAuthResult
+{
+    uint32_t magic;
+    uint32_t message_type;
+    int32_t status;          // 0 = accepted, 1 = denied
+    char reason[128];
+
+    ZmqAuthResult()
+    {
+        memset(this, 0, sizeof(ZmqAuthResult));
+        magic = ANARI_USD_MAGIC;
+        message_type = static_cast<uint32_t>(ZmqMessageType::AUTH_RESULT);
+    }
+
+    void setReason(const std::string& r)
+    {
+        memset(reason, 0, sizeof(reason));
+        const size_t copyLen = std::min(r.size(), sizeof(reason) - 1);
+        memcpy(reason, r.c_str(), copyLen);
+    }
+
+    std::string getReason() const
+    {
+        return std::string(reason, strnlen(reason, sizeof(reason)));
+    }
+};
+
 #pragma pack(pop)
 
 namespace MessageUtils
@@ -709,6 +814,10 @@ namespace MessageUtils
             case ZmqMessageType::RESP_PROPERTY:
             case ZmqMessageType::REQ_SCENE_SNAPSHOT:
             case ZmqMessageType::RESP_SCENE_SNAPSHOT:
+            case ZmqMessageType::AUTH_INIT:
+            case ZmqMessageType::AUTH_CHALLENGE:
+            case ZmqMessageType::AUTH_RESPONSE:
+            case ZmqMessageType::AUTH_RESULT:
                 return true;
             default:
                 return false;
@@ -760,6 +869,10 @@ namespace MessageUtils
             case ZmqMessageType::RESP_PROPERTY: return "RESP_PROPERTY";
             case ZmqMessageType::REQ_SCENE_SNAPSHOT: return "REQ_SCENE_SNAPSHOT";
             case ZmqMessageType::RESP_SCENE_SNAPSHOT: return "RESP_SCENE_SNAPSHOT";
+            case ZmqMessageType::AUTH_INIT: return "AUTH_INIT";
+            case ZmqMessageType::AUTH_CHALLENGE: return "AUTH_CHALLENGE";
+            case ZmqMessageType::AUTH_RESPONSE: return "AUTH_RESPONSE";
+            case ZmqMessageType::AUTH_RESULT: return "AUTH_RESULT";
             default: return "UNKNOWN";
         }
     }
@@ -779,5 +892,9 @@ static_assert(sizeof(ZmqFileNotification) == 317, "ZmqFileNotification wire layo
 static_assert(sizeof(ZmqWorkerReady) == 140, "ZmqWorkerReady wire layout changed");
 static_assert(sizeof(ZmqBrokerAck) == 76, "ZmqBrokerAck wire layout changed");
 static_assert(sizeof(ZmqSceneUpdate) == 528, "ZmqSceneUpdate wire layout changed");
+static_assert(sizeof(ZmqAuthInit) == 140, "ZmqAuthInit wire layout changed");
+static_assert(sizeof(ZmqAuthChallenge) == 40, "ZmqAuthChallenge wire layout changed");
+static_assert(sizeof(ZmqAuthResponse) == 40, "ZmqAuthResponse wire layout changed");
+static_assert(sizeof(ZmqAuthResult) == 140, "ZmqAuthResult wire layout changed");
 
 } // namespace anari_usd_protocol

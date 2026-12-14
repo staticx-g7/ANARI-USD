@@ -1,5 +1,6 @@
 
 #include "UsdBridgeZmqBroker.h"
+#include "AnariUsdAuth.h"
 #include "UsdBridge/UsdBridgeMemoryStore.h"
 #include "UsdBridge/xxhash/xxhash.h"
 #include "UsdBridge/DiffCaptureStatus.h"
@@ -260,12 +261,25 @@ bool ZmqBroker::Initialize(int expectedWorkers) {
                       << ")" << std::endl;
         }
 #else
-        std::string ib_ip = "127.0.0.1";
-        std::string bind_ip = ib_ip;
+        const char* bind_ip_env = getenv("DIFFCAPTURE_BIND_IP");
+        std::string bind_ip = (bind_ip_env && bind_ip_env[0]) ? bind_ip_env : "0.0.0.0";
+        std::string ib_ip = bind_ip;
         broker_ip_ = ib_ip;
 
-        std::cout << "[Non-MPI ZMQ Broker] Using localhost IP: " << ib_ip << std::endl;
+        std::cout << "[Non-MPI ZMQ Broker] Binding on " << bind_ip
+                  << " (set DIFFCAPTURE_BIND_IP to restrict)" << std::endl;
 #endif
+
+        {
+            const char* pw_env = getenv("ANARI_USD_PASSWORD");
+            if (pw_env && pw_env[0]) {
+                password_ = pw_env;
+                std::cout << "[ZMQ Broker] Password protection ENABLED (ANARI_USD_PASSWORD)" << std::endl;
+            } else {
+                password_ = anari_usd_auth::generatePassword();
+                std::cout << "[ZMQ Broker] Password protection ENABLED (generated for this run)" << std::endl;
+            }
+        }
 
 #ifndef ANARI_USD_ENABLE_MPI
         bool isSingleRankMode = true;
@@ -302,27 +316,25 @@ bool ZmqBroker::Initialize(int expectedWorkers) {
             ssh_info << "║ ZMQ BROKER CONNECTION INFORMATION                                             ║" << std::endl;
             ssh_info << "╚════════════════════════════════════════════════════════════════════════════════╝" << std::endl;
 
+            const std::string advertised_host =
+                (bind_ip == "0.0.0.0" || bind_ip == "*") ? "<this-host-public-ip>" : bind_ip;
+            ssh_info << "DIRECT CONNECTION (no SSH needed):" << std::endl;
+            ssh_info << "  Endpoint: tcp://" << advertised_host << ":" << client_port_ << std::endl;
+            ssh_info << "  Password: " << password_ << std::endl;
+            ssh_info << "  (share this password with clients; valid for this run only)" << std::endl;
+            ssh_info << std::endl;
+            ssh_info << "ALTERNATIVE - SSH TUNNEL:" << std::endl;
 #ifdef ANARI_USD_ENABLE_MPI
             if (expectedWorkers > 0) {
-                ssh_info << "SSH TUNNEL COMMAND FOR REMOTE ACCESS:" << std::endl;
                 ssh_info << "ssh -N -L " << client_port_ << ":" << ib_ip << ":" << client_port_ << " \\" << std::endl;
-                ssh_info << " -i ~/.ssh/ed_25519_universal_openssh \\" << std::endl;
-                ssh_info << " george2@jureca04.fz-juelich.de" << std::endl;
             } else {
-                ssh_info << "REMOTE LOCALHOST BROKER (NO MPI SPLIT):" << std::endl;
                 ssh_info << "ssh -N -L " << client_port_ << ":localhost:" << client_port_ << " \\" << std::endl;
-                ssh_info << " -i ~/.ssh/ed_25519_universal_openssh \\" << std::endl;
-                ssh_info << " george2@jureca04.fz-juelich.de" << std::endl;
             }
 #else
-            ssh_info << "REMOTE LOCALHOST BROKER (NON-MPI / MAIN GUI):" << std::endl;
             ssh_info << "ssh -N -L " << client_port_ << ":localhost:" << client_port_ << " \\" << std::endl;
+#endif
             ssh_info << " -i ~/.ssh/ed_25519_universal_openssh \\" << std::endl;
             ssh_info << " george2@jureca04.fz-juelich.de" << std::endl;
-
-            ssh_info << "\nDIRECT LOCAL CONNECTION (if running on same machine):" << std::endl;
-            ssh_info << "Connect to: localhost:" << client_port_ << std::endl;
-#endif
             ssh_info << std::flush;
 
             std::cerr << ssh_info.str();
@@ -510,6 +522,23 @@ void ZmqBroker::MessageLoopThread() {
                 BVERB << "[Rank 0 MPI Broker] DEBUG: Received client request - size="
                       << request.size() << " bytes, client_id=" << client_id.substr(0, 8) << "..."
                       << ", sizeof(ZmqFileRequest)=" << sizeof(ZmqFileRequest) << std::endl;
+
+                if (request.size() >= 8) {
+                    uint32_t hdrMagic = 0, hdrType = 0;
+                    memcpy(&hdrMagic, request.data(), 4);
+                    memcpy(&hdrType, static_cast<const uint8_t*>(request.data()) + 4, 4);
+                    if (hdrMagic == USD_FILE_MAGIC &&
+                        (hdrType == static_cast<uint32_t>(ZmqMessageType::AUTH_INIT) ||
+                         hdrType == static_cast<uint32_t>(ZmqMessageType::AUTH_RESPONSE))) {
+                        HandleClientAuth(client_id, request);
+                        continue;
+                    }
+                }
+
+                if (!ClientAllowed(client_id)) {
+                    SendAuthResult(client_id, 1, "authentication required - send AUTH_INIT with the run password");
+                    continue;
+                }
 
                 if (request.size() < sizeof(ZmqFileRequest)) {
                     BVERB << "[Rank 0 MPI Broker] DEBUG: Request too small for binary message ("
@@ -1513,8 +1542,8 @@ void ZmqBroker::SSHReminderThread() {
         std::cerr << " -i ~/.ssh/ed_25519_universal_openssh \\" << std::endl;
         std::cerr << " george2@jureca04.fz-juelich.de" << std::endl;
         std::cerr << std::endl;
-        std::cerr << "Then run: cd ~/Desktop/Github/ANARI-USD/laptop_client" << std::endl;
-        std::cerr << "          python3 usd_stream_client.py --discover 0 1 2 3 --download-all" << std::endl;
+        std::cerr << "Or connect directly (no SSH): tcp://<host-ip>:" << client_port_
+                  << " - password printed in the startup banner" << std::endl;
         std::cerr << std::endl;
         std::cerr << std::flush;
     }
@@ -1554,6 +1583,97 @@ bool ZmqBroker::SendToClient(const std::string& clientId, const void* data, size
         std::cerr << "[Rank 0 MPI Broker] Send to client error: " << e.what() << std::endl;
         return false;
     }
+}
+
+bool ZmqBroker::ClientAllowed(const std::string& client_id) const {
+    return password_.empty() ||
+           authenticated_clients_.find(client_id) != authenticated_clients_.end();
+}
+
+void ZmqBroker::SendAuthResult(const std::string& client_id, int32_t status, const std::string& reason) {
+    ZmqAuthResult result;
+    result.status = status;
+    result.setReason(reason);
+    SendToClient(client_id, &result, sizeof(result));
+}
+
+bool ZmqBroker::HandleClientAuth(const std::string& client_id, const zmq::message_t& request) {
+    if (request.size() < 8) return false;
+    uint32_t msgType = 0;
+    memcpy(&msgType, static_cast<const uint8_t*>(request.data()) + 4, 4);
+
+    if (msgType == static_cast<uint32_t>(ZmqMessageType::AUTH_INIT)) {
+        if (request.size() < sizeof(ZmqAuthInit)) {
+            SendAuthResult(client_id, 1, "malformed AUTH_INIT");
+            return true;
+        }
+        ZmqAuthInit init;
+        memcpy(&init, request.data(), sizeof(init));
+        std::string session = init.getSessionId();
+        if (session.empty()) session = client_id.substr(0, 12);
+        std::string username = init.getUsername();
+        if (username.empty()) username = "anonymous";
+
+        if (password_.empty()) {
+            SendAuthResult(client_id, 0, "open access");
+            authenticated_clients_.insert(client_id);
+            client_sessions_[client_id] = session;
+            client_users_[client_id] = username;
+            client_ids_.insert(client_id);
+            std::cout << "[ZMQ Broker] User '" << username << "' session '" << session
+                      << "' connected (open access)" << std::endl;
+            return true;
+        }
+
+        PendingAuth pending;
+        std::random_device rd;
+        for (auto& b : pending.nonce) b = static_cast<uint8_t>(rd());
+        pending.session_id = session;
+        pending.username = username;
+        pending_auth_[client_id] = pending;
+
+        ZmqAuthChallenge challenge;
+        memcpy(challenge.nonce, pending.nonce.data(), pending.nonce.size());
+        SendToClient(client_id, &challenge, sizeof(challenge));
+        std::cout << "[ZMQ Broker] Auth challenge sent to user '" << username
+                  << "' session '" << session << "'" << std::endl;
+        return true;
+    }
+
+    if (msgType == static_cast<uint32_t>(ZmqMessageType::AUTH_RESPONSE)) {
+        if (request.size() < sizeof(ZmqAuthResponse)) {
+            SendAuthResult(client_id, 1, "malformed AUTH_RESPONSE");
+            return true;
+        }
+        auto it = pending_auth_.find(client_id);
+        if (it == pending_auth_.end()) {
+            SendAuthResult(client_id, 1, "no challenge pending - send AUTH_INIT first");
+            return true;
+        }
+        ZmqAuthResponse response;
+        memcpy(&response, request.data(), sizeof(response));
+        uint8_t expected[32];
+        anari_usd_auth::authDigest(password_, it->second.nonce.data(), expected);
+        if (!anari_usd_auth::constantTimeEqual(expected, response.digest, 32)) {
+            std::cerr << "[ZMQ Broker] AUTH DENIED for user '" << it->second.username
+                      << "' session '" << it->second.session_id << "' (wrong password)" << std::endl;
+            SendAuthResult(client_id, 1, "invalid password");
+            return true;
+        }
+        const std::string session = it->second.session_id;
+        const std::string username = it->second.username;
+        pending_auth_.erase(it);
+        SendAuthResult(client_id, 0, "authenticated");
+        authenticated_clients_.insert(client_id);
+        client_sessions_[client_id] = session;
+        client_users_[client_id] = username;
+        client_ids_.insert(client_id);
+        std::cout << "[ZMQ Broker] User '" << username << "' session '" << session
+                  << "' authenticated" << std::endl;
+        return true;
+    }
+
+    return false;
 }
 
 bool ZmqBroker::BroadcastToWorkers(const void* data, size_t size) {

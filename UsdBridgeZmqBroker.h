@@ -6,6 +6,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <mutex>
@@ -29,6 +30,10 @@ using anari_usd_protocol::ZmqFileComplete;
 using anari_usd_protocol::ZmqFileNotification;
 using anari_usd_protocol::ZmqPropertyResponse;
 using anari_usd_protocol::ZmqSceneUpdate;
+using anari_usd_protocol::ZmqAuthInit;
+using anari_usd_protocol::ZmqAuthChallenge;
+using anari_usd_protocol::ZmqAuthResponse;
+using anari_usd_protocol::ZmqAuthResult;
 
 constexpr uint32_t USD_FILE_MAGIC = anari_usd_protocol::ANARI_USD_MAGIC;
 constexpr size_t DEFAULT_CHUNK_SIZE = anari_usd_protocol::ANARI_USD_DEFAULT_CHUNK_SIZE;
@@ -91,6 +96,12 @@ private:
     void QueueRank0FileTransfer(const std::string& client_id, uint32_t request_id,
                                 const char* filename, uint32_t chunk_size);
 
+    // Password handshake (AUTH_INIT / AUTH_RESPONSE). Returns true when the
+    // message was consumed as an auth message.
+    bool HandleClientAuth(const std::string& client_id, const zmq::message_t& request);
+    void SendAuthResult(const std::string& client_id, int32_t status, const std::string& reason);
+    bool ClientAllowed(const std::string& client_id) const;
+
     std::unique_ptr<zmq::context_t> context_;
     std::unique_ptr<zmq::socket_t> router_;        // Port worker_port_ - for workers (DEALER)
     std::unique_ptr<zmq::socket_t> client_router_; // Port client_port_ - for laptop clients (DEALER)
@@ -103,6 +114,18 @@ private:
     std::map<std::string, int> worker_map_;
     std::map<uint32_t, std::string> client_map_;
     std::set<std::string> client_ids_;              // Unique client identities for notifications
+
+    // Password protection. password_ empty = open access (legacy behaviour).
+    std::string password_;
+    std::set<std::string> authenticated_clients_;   // routing identities that passed the handshake
+    std::map<std::string, std::string> client_sessions_;  // routing identity -> user-chosen session id
+    std::map<std::string, std::string> client_users_;     // routing identity -> username
+    struct PendingAuth {
+        std::array<uint8_t, 32> nonce;
+        std::string session_id;
+        std::string username;
+    };
+    std::map<std::string, PendingAuth> pending_auth_;
 
     struct BroadcastState {
         int pending = 0;
