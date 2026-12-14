@@ -44,6 +44,10 @@ static bool BrokerVerbose() {
 #define BVERB if (BrokerVerbose()) std::cout
 #define WVERB if (BrokerVerbose()) std::cout
 
+#ifndef _WIN32
+static void SpawnStatusPopup(const std::string& statusFile);
+#endif
+
 
 static std::string ExtractJsonArray(const std::string& json) {
     size_t start = json.find("\"files\":[");
