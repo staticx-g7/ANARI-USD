@@ -141,11 +141,14 @@ def render(data, now):
                    f" {'rate':>10} {'files':>6}  last")
         for c in clients:
             u = c.get("username", "?")
+            last = age_ms(c.get("last_ms", 0), now * 1000)
+            idle = c.get("last_ms", 0) and now * 1000 - c["last_ms"] > 10000
+            last_str = f"{YELLOW}{last} (idle){RESET}" if idle else last
             out.append(f"   {u:<14} {c.get('session', '-'):<14}"
                        f" {human(c.get('bytes', 0)):>10}"
                        f" {rate(user_rates.get(u, 0)):>10}"
                        f" {c.get('files', 0):>6}"
-                       f"  {age_ms(c.get('last_ms', 0), now * 1000)}")
+                       f"  {last_str}")
     else:
         out.append(f"   {DIM}(none connected){RESET}")
     out.append("")

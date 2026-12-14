@@ -137,7 +137,8 @@ private:
         uint64_t bytes = 0;
         uint64_t msgs = 0;
         uint64_t files = 0;
-        uint64_t last_ms = 0;
+        uint64_t last_ms = 0;     // last broker -> client send
+        uint64_t last_rx_ms = 0;  // last client -> broker message (liveness)
     };
     std::map<std::string, ClientStats> client_stats_;
     int expected_workers_ = 0;  // runtime topology: 0 = single process

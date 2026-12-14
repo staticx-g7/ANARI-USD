@@ -547,6 +547,10 @@ void ZmqBroker::MessageLoopThread() {
                 std::string client_id(static_cast<const char*>(client_identity.data()),
                                      client_identity.size());
 
+                client_stats_[client_id].last_rx_ms = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+
                 BVERB << "[Rank 0 MPI Broker] DEBUG: Received client request - size="
                       << request.size() << " bytes, client_id=" << client_id.substr(0, 8) << "..."
                       << ", sizeof(ZmqFileRequest)=" << sizeof(ZmqFileRequest) << std::endl;
@@ -1701,6 +1705,43 @@ void ZmqBroker::MaybeWriteStatusFile() {
     if (now - last_status_write_ < std::chrono::seconds(1)) return;
     last_status_write_ = now;
 
+    // Drop clients that went silent. Live middleware pings every 5 s when
+    // idle, so 30 s of silence means the peer is gone (ZMQ ROUTER gives no
+    // disconnect event). ANARI_USD_CLIENT_IDLE_MS=0 disables the eviction.
+    static const uint64_t idleMs = []() -> uint64_t {
+        const char* env = getenv("ANARI_USD_CLIENT_IDLE_MS");
+        if (!env || !env[0]) return 30000;
+        const long long v = atoll(env);
+        return v > 0 ? static_cast<uint64_t>(v) : 0;
+    }();
+    if (idleMs > 0) {
+        const uint64_t nowMs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        for (auto it = authenticated_clients_.begin(); it != authenticated_clients_.end();) {
+            const auto st = client_stats_.find(*it);
+            const uint64_t rx = st != client_stats_.end() ? st->second.last_rx_ms : 0;
+            if (rx && nowMs - rx > idleMs) {
+                const auto u = client_users_.find(*it);
+                const auto s = client_sessions_.find(*it);
+                std::cout << "[ZMQ Broker] Client '"
+                          << (u != client_users_.end() ? u->second : "anonymous")
+                          << "' session '"
+                          << (s != client_sessions_.end() ? s->second : "")
+                          << "' dropped (silent " << (nowMs - rx) / 1000 << "s)"
+                          << std::endl;
+                client_users_.erase(*it);
+                client_sessions_.erase(*it);
+                client_stats_.erase(*it);
+                client_ids_.erase(*it);
+                pending_auth_.erase(*it);
+                it = authenticated_clients_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     const uint64_t epochSec = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1753,7 +1794,7 @@ void ZmqBroker::MaybeWriteStatusFile() {
         const uint64_t bytes = st != client_stats_.end() ? st->second.bytes : 0;
         const uint64_t msgs = st != client_stats_.end() ? st->second.msgs : 0;
         const uint64_t files = st != client_stats_.end() ? st->second.files : 0;
-        const uint64_t lastMs = st != client_stats_.end() ? st->second.last_ms : 0;
+        const uint64_t lastMs = st != client_stats_.end() ? st->second.last_rx_ms : 0;
         totalBytes += bytes;
         totalMsgs += msgs;
         totalFiles += files;
