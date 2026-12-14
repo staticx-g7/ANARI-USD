@@ -37,6 +37,9 @@ def human(n):
 def age(ts, now):
     if not ts:
         return "-"
+    # Notification timestamps arrive in milliseconds; the snapshot ts is seconds.
+    if ts > 10**12:
+        ts //= 1000
     ago = max(0, int(now - ts))
     if ago < 60:
         return f"{ago}s ago"
@@ -100,12 +103,13 @@ def render(data, now):
     files = data.get("files", {})
     out.append(f"{BOLD}Files served: {files.get('count', 0)} "
                f"({human(files.get('bytes', 0))}){RESET}")
-    for e in files.get("entries", []):
+    entries = files.get("entries", [])
+    for e in entries[:10]:
         name = e.get("name", "?")
         if len(name) > 56:
             name = "..." + name[-53:]
         out.append(f"  {name:<56} {human(e.get('size', 0)):>10}")
-    extra = files.get("count", 0) - len(files.get("entries", []))
+    extra = files.get("count", 0) - min(len(entries), 10)
     if extra > 0:
         out.append(f"  ... and {extra} more")
     out.append("")

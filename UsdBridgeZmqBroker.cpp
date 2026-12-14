@@ -1643,7 +1643,7 @@ static void SpawnStatusPopup(const std::string& statusFile) {
         setsid();
         if (fork() == 0) {
             execlp("xterm", "xterm", "-title", "JUSYNC Broker",
-                   "-fa", "Monospace", "-fs", "11",
+                   "-fa", "Monospace", "-fs", "11", "-geometry", "100x40",
                    "-e", "jusync-broker-watch", statusFile.c_str(),
                    static_cast<char*>(nullptr));
             _exit(127);
