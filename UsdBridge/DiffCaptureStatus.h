@@ -32,6 +32,10 @@ public:
 
     size_t UpdatesInLastWindow(uint64_t windowSec) const;
 
+    // Locked copies for the optional broker status file (ANARI_USD_STATUS_FILE).
+    std::map<int, std::string> RankHosts() const;
+    std::map<int, RankFileUpdate> LastUpdates() const;
+
     void Disable();
 
 private:

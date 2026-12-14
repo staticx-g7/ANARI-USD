@@ -291,6 +291,10 @@ install(TARGETS anari_library_usd
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 
+# Optional live broker status dashboard. The broker pops it in an xterm when
+# ANARI_USD_STATUS_FILE is set (ANARI_USD_STATUS_POPUP=0 disables the popup).
+install(PROGRAMS tools/jusync-broker-watch DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 ## Install optional pdbs
 ## install(FILES $<TARGET_PDB_FILE:anari_library_usd> DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
 

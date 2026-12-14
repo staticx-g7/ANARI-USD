@@ -15,12 +15,19 @@
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 
 #ifdef ANARI_USD_ENABLE_MPI
 #include <mpi.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <unistd.h>
+#endif
+
+#ifndef _WIN32
+#include <sys/stat.h>  // chmod for the status file (contains the run password)
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -281,6 +288,21 @@ bool ZmqBroker::Initialize(int expectedWorkers) {
             }
         }
 
+        {
+            const char* status_env = getenv("ANARI_USD_STATUS_FILE");
+            if (status_env && status_env[0]) {
+                status_file_ = status_env;
+                std::cout << "[ZMQ Broker] Status file ENABLED: " << status_file_ << std::endl;
+#ifndef _WIN32
+                const char* popup_env = getenv("ANARI_USD_STATUS_POPUP");
+                const bool popup = !popup_env || (popup_env[0] && popup_env[0] != '0');
+                if (popup && getenv("DISPLAY")) {
+                    SpawnStatusPopup(status_file_);
+                }
+#endif
+            }
+        }
+
 #ifndef ANARI_USD_ENABLE_MPI
         bool isSingleRankMode = true;
 #else
@@ -496,6 +518,7 @@ void ZmqBroker::MessageLoopThread() {
     try {
         while (message_loop_active_) {
             TickPendingTransfers(2);
+            MaybeWriteStatusFile();
 
             zmq::pollitem_t items[] = {
                 { *router_, 0, ZMQ_POLLIN, 0 },        // Messages from workers (ROUTER)
@@ -1583,6 +1606,166 @@ bool ZmqBroker::SendToClient(const std::string& clientId, const void* data, size
         std::cerr << "[Rank 0 MPI Broker] Send to client error: " << e.what() << std::endl;
         return false;
     }
+}
+
+#ifndef _WIN32
+static bool FindOnPath(const char* name) {
+    const char* path = getenv("PATH");
+    if (!path) return false;
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        const std::string full = dir + "/" + name;
+        if (access(full.c_str(), X_OK) == 0) return true;
+    }
+    return false;
+}
+
+// Pop a terminal running the installed jusync-broker-watch dashboard. Once
+// per process; detached via double-fork so the broker never reaps a zombie
+// and the terminal survives ParaView restarts within the same session.
+static void SpawnStatusPopup(const std::string& statusFile) {
+    static std::atomic<bool> spawned{false};
+    if (spawned.exchange(true)) return;
+    if (!FindOnPath("xterm") || !FindOnPath("jusync-broker-watch")) {
+        std::cout << "[ZMQ Broker] Status popup skipped "
+                     "(xterm or jusync-broker-watch not on PATH)" << std::endl;
+        return;
+    }
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        setsid();
+        if (fork() == 0) {
+            execlp("xterm", "xterm", "-title", "JUSYNC Broker",
+                   "-fa", "Monospace", "-fs", "11",
+                   "-e", "jusync-broker-watch", statusFile.c_str(),
+                   static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        _exit(0);
+    }
+    waitpid(pid, nullptr, 0);
+    std::cout << "[ZMQ Broker] Status popup launched (xterm)" << std::endl;
+}
+#endif
+
+static std::string JsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += c;
+                }
+        }
+    }
+    return out;
+}
+
+void ZmqBroker::MaybeWriteStatusFile() {
+    if (status_file_.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_status_write_ < std::chrono::seconds(1)) return;
+    last_status_write_ = now;
+
+    const uint64_t epochSec = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+
+    auto lastUpdates = GetDiffCaptureStatus().LastUpdates();
+
+    std::ostringstream js;
+    js << "{\"ts\":" << epochSec
+       << ",\"mode\":\""
+#ifdef ANARI_USD_ENABLE_MPI
+       << "mpi"
+#else
+       << "non-mpi"
+#endif
+       << "\",\"host\":\"" << JsonEscape(broker_ip_)
+       << "\",\"client_port\":" << client_port_
+       << ",\"worker_port\":" << worker_port_
+       << ",\"endpoint\":\"tcp://" << JsonEscape(broker_ip_) << ":" << client_port_
+       << "\",\"auth\":\"" << (password_.empty() ? "open" : "password")
+       << "\",\"password\":\"" << JsonEscape(password_) << "\"";
+
+    js << ",\"ranks\":[";
+    bool first = true;
+    for (const auto& w : workers_) {
+        if (!first) js << ",";
+        first = false;
+        js << "{\"rank\":" << w.rank
+           << ",\"hostname\":\"" << JsonEscape(w.hostname)
+           << "\",\"address\":\"" << JsonEscape(w.ib_address)
+           << "\",\"ready\":" << (w.ready ? "true" : "false");
+        auto it = lastUpdates.find(w.rank);
+        if (it != lastUpdates.end()) {
+            js << ",\"last_file\":\"" << JsonEscape(it->second.filename)
+               << "\",\"category\":\"" << JsonEscape(it->second.category)
+               << "\",\"last_ts\":" << it->second.timestamp;
+        }
+        js << "}";
+    }
+    js << "]";
+
+    js << ",\"clients\":[";
+    first = true;
+    for (const auto& id : authenticated_clients_) {
+        if (!first) js << ",";
+        first = false;
+        auto u = client_users_.find(id);
+        auto s = client_sessions_.find(id);
+        js << "{\"username\":\"" << JsonEscape(u != client_users_.end() ? u->second : "anonymous")
+           << "\",\"session\":\"" << JsonEscape(s != client_sessions_.end() ? s->second : "")
+           << "\"}";
+    }
+    js << "]";
+
+    std::ostringstream fjs;
+    fjs << ",\"files\":{\"count\":0,\"bytes\":0,\"entries\":[]}";
+    if (g_rankMemoryStore) {
+        auto files = g_rankMemoryStore->ListFiles();
+        fjs.str(std::string());
+        fjs << ",\"files\":{\"count\":" << files.size()
+            << ",\"bytes\":" << g_rankMemoryStore->GetTotalMemoryUsage()
+            << ",\"entries\":[";
+        size_t emitted = 0;
+        for (const auto& name : files) {
+            if (emitted >= 40) break;
+            auto entry = g_rankMemoryStore->GetFile(name);
+            if (!entry) continue;
+            if (emitted) fjs << ",";
+            fjs << "{\"name\":\"" << JsonEscape(name) << "\",\"size\":" << entry->size() << "}";
+            ++emitted;
+        }
+        fjs << "]}";
+    }
+    js << fjs.str();
+
+    js << ",\"pending_transfers\":" << pending_transfers_.size() << "}";
+
+    const std::string tmp = status_file_ + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << js.str();
+    }
+#ifndef _WIN32
+    chmod(tmp.c_str(), 0600);  // contains the run password
+#endif
+    std::rename(tmp.c_str(), status_file_.c_str());
 }
 
 bool ZmqBroker::ClientAllowed(const std::string& client_id) const {

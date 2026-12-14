@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Live terminal dashboard for the ANARI-USD ZMQ broker.
+
+Reads the JSON snapshot the broker writes when ANARI_USD_STATUS_FILE is set
+and redraws once a second. The broker pops this in an xterm automatically
+(ANARI_USD_STATUS_POPUP=0 disables the popup); it can also be run by hand:
+
+    jusync-broker-watch [path-to-status.json]
+
+Optional everywhere: no status file -> "waiting"; unset ANARI_USD_STATUS_FILE
+-> the broker writes nothing and never pops a terminal.
+"""
+import json
+import os
+import sys
+import time
+
+PATH = sys.argv[1] if len(sys.argv) > 1 else os.environ.get(
+    "ANARI_USD_STATUS_FILE", "/tmp/anari-usd-broker.json")
+
+CLEAR = "\033[2J\033[H"
+BOLD = "\033[1m"
+GREEN = "\033[92m"
+YELLOW = "\033[93m"
+CYAN = "\033[96m"
+RED = "\033[91m"
+RESET = "\033[0m"
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+
+
+def age(ts, now):
+    if not ts:
+        return "-"
+    ago = max(0, int(now - ts))
+    if ago < 60:
+        return f"{ago}s ago"
+    if ago < 3600:
+        return f"{ago // 60}m{ago % 60:02d}s"
+    return f"{ago // 3600}h{(ago % 3600) // 60:02d}m"
+
+
+def render(data, now):
+    out = [f"{BOLD}{CYAN}JUSYNC BROKER STATUS{RESET}  ({PATH})", ""]
+    if data is None:
+        out.append(f"{YELLOW}waiting for broker...{RESET}")
+        out.append("the broker writes this snapshot once per second while")
+        out.append("ANARI_USD_STATUS_FILE is set.")
+        return out
+
+    ts = data.get("ts", 0)
+    stale = now - ts > 5
+    state = f"{RED}OFFLINE (last seen {age(ts, now)}){RESET}" if stale \
+        else f"{GREEN}live{RESET} - updated {age(ts, now)}"
+    mode = data.get("mode", "?")
+    ranks = data.get("ranks", [])
+    if mode == "mpi":
+        mode_str = f"MPI broker - {len(ranks)} rank(s)"
+    else:
+        mode_str = "Single process (non-MPI) - one device serving"
+
+    out += [
+        f"  {state}",
+        f"  mode      {BOLD}{mode_str}{RESET}",
+        f"  endpoint  {BOLD}{data.get('endpoint', '?')}{RESET}",
+    ]
+    if data.get("auth") == "open":
+        out.append(f"  password  {YELLOW}(open access - no password){RESET}")
+    else:
+        out.append(f"  password  {BOLD}{YELLOW}{data.get('password', '?')}{RESET}")
+    out.append("")
+
+    out.append(f"{BOLD}Ranks{RESET}")
+    out.append(f"  {'rank':<5} {'host':<16} {'state':<8} {'updated':<10} last file")
+    for r in ranks:
+        last = r.get("last_file") or "(no update yet)"
+        if len(last) > 44:
+            last = "..." + last[-41:]
+        ready = f"{GREEN}ready{RESET}" if r.get("ready") else f"{YELLOW}waiting{RESET}"
+        out.append(f"  {r.get('rank', '?'):<5} {r.get('hostname', '?'):<16} "
+                   f"{ready:<17} {age(r.get('last_ts', 0), now):<10} {last}")
+    if not ranks:
+        out.append("  (none registered)")
+    out.append("")
+
+    clients = data.get("clients", [])
+    out.append(f"{BOLD}Connected clients ({len(clients)}){RESET}")
+    if clients:
+        for c in clients:
+            out.append(f"  {c.get('username', '?'):<20} session {c.get('session', '-')}")
+    else:
+        out.append("  (none connected)")
+    out.append("")
+
+    files = data.get("files", {})
+    out.append(f"{BOLD}Files served: {files.get('count', 0)} "
+               f"({human(files.get('bytes', 0))}){RESET}")
+    for e in files.get("entries", []):
+        name = e.get("name", "?")
+        if len(name) > 56:
+            name = "..." + name[-53:]
+        out.append(f"  {name:<56} {human(e.get('size', 0)):>10}")
+    extra = files.get("count", 0) - len(files.get("entries", []))
+    if extra > 0:
+        out.append(f"  ... and {extra} more")
+    out.append("")
+    out.append(f"pending transfers: {data.get('pending_transfers', 0)}")
+    return out
+
+
+def main():
+    while True:
+        data = None
+        try:
+            with open(PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            pass
+        sys.stdout.write(CLEAR + "\n".join(render(data, time.time())) + "\n")
+        sys.stdout.flush()
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

@@ -63,6 +63,16 @@ void DiffCaptureStatus::OnNotification(int sourceRank, const char* filename, uin
     }
 }
 
+std::map<int, std::string> DiffCaptureStatus::RankHosts() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return rankHosts_;
+}
+
+std::map<int, RankFileUpdate> DiffCaptureStatus::LastUpdates() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastUpdate_;
+}
+
 void DiffCaptureStatus::Disable() {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = false;

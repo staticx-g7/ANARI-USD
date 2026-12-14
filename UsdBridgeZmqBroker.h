@@ -96,6 +96,11 @@ private:
     void QueueRank0FileTransfer(const std::string& client_id, uint32_t request_id,
                                 const char* filename, uint32_t chunk_size);
 
+    // Optional JSON status snapshot (ANARI_USD_STATUS_FILE). Called from the
+    // message loop thread, which owns all client/worker state, so no locking
+    // is needed. Empty status_file_ disables it entirely.
+    void MaybeWriteStatusFile();
+
     // Password handshake (AUTH_INIT / AUTH_RESPONSE). Returns true when the
     // message was consumed as an auth message.
     bool HandleClientAuth(const std::string& client_id, const zmq::message_t& request);
@@ -144,6 +149,8 @@ private:
     std::thread status_printer_thread_;
     std::atomic<bool> status_printer_active_{false};
     std::string broker_ip_;  // Store broker IP for SSH reminder
+    std::string status_file_;  // ANARI_USD_STATUS_FILE; empty = disabled
+    std::chrono::steady_clock::time_point last_status_write_{};
 };
 
 class ZmqWorker {
