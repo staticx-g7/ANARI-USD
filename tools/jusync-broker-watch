@@ -7,6 +7,10 @@ and redraws once a second. The broker pops this in an xterm automatically
 
     jusync-broker-watch [path-to-status.json]
 
+Shows mode (single process vs MPI ranks), endpoint, password, live throughput
+sparkline, connected clients with per-client bytes/rate/files, a transfer map
+(broker -> client bars), per-rank last file, and the served file list.
+
 Optional everywhere: no status file -> "waiting"; unset ANARI_USD_STATUS_FILE
 -> the broker writes nothing and never pops a terminal.
 """
@@ -14,17 +18,25 @@ import json
 import os
 import sys
 import time
+from collections import deque
 
 PATH = sys.argv[1] if len(sys.argv) > 1 else os.environ.get(
     "ANARI_USD_STATUS_FILE", "/tmp/anari-usd-broker.json")
 
 CLEAR = "\033[2J\033[H"
 BOLD = "\033[1m"
+DIM = "\033[2m"
 GREEN = "\033[92m"
 YELLOW = "\033[93m"
 CYAN = "\033[96m"
+MAGENTA = "\033[95m"
 RED = "\033[91m"
 RESET = "\033[0m"
+SPARK = "▁▂▃▄▅▆▇█"
+HLINE = "─" * 78
+
+# (ts, total_bytes, {username: bytes}) samples, one per redraw, last 60 kept.
+HISTORY = deque(maxlen=60)
 
 
 def human(n):
@@ -34,23 +46,47 @@ def human(n):
         n /= 1024.0
 
 
+def rate(n):
+    return human(n) + "/s"
+
+
+def age_ms(ms, now_ms):
+    if not ms:
+        return "-"
+    ago = max(0, int((now_ms - ms) / 1000))
+    if ago < 60:
+        return f"{ago}s"
+    if ago < 3600:
+        return f"{ago // 60}m{ago % 60:02d}s"
+    return f"{ago // 3600}h{(ago % 3600) // 60:02d}m"
+
+
 def age(ts, now):
     if not ts:
         return "-"
     # Notification timestamps arrive in milliseconds; the snapshot ts is seconds.
     if ts > 10**12:
         ts //= 1000
-    ago = max(0, int(now - ts))
-    if ago < 60:
-        return f"{ago}s ago"
-    if ago < 3600:
-        return f"{ago // 60}m{ago % 60:02d}s"
-    return f"{ago // 3600}h{(ago % 3600) // 60:02d}m"
+    return age_ms(ts * 1000, now * 1000)
+
+
+def sparkline(values):
+    if not values:
+        return ""
+    top = max(values) or 1
+    return "".join(SPARK[min(7, int(v / top * 7))] for v in values)
+
+
+def bar(value, top, width=24):
+    if top <= 0:
+        return ""
+    return "█" * max(1 if value else 0, int(round(value / top * width)))
 
 
 def render(data, now):
-    out = [f"{BOLD}{CYAN}JUSYNC BROKER STATUS{RESET}  ({PATH})", ""]
+    out = [f"{BOLD}{CYAN}JUSYNC BROKER STATUS{RESET}  {DIM}({PATH}){RESET}"]
     if data is None:
+        out.append("")
         out.append(f"{YELLOW}waiting for broker...{RESET}")
         out.append("the broker writes this snapshot once per second while")
         out.append("ANARI_USD_STATUS_FILE is set.")
@@ -60,60 +96,99 @@ def render(data, now):
     stale = now - ts > 5
     state = f"{RED}OFFLINE (last seen {age(ts, now)}){RESET}" if stale \
         else f"{GREEN}live{RESET} - updated {age(ts, now)}"
-    mode = data.get("mode", "?")
     ranks = data.get("ranks", [])
-    if mode == "mpi":
-        mode_str = f"MPI broker - {len(ranks)} rank(s)"
-    else:
-        mode_str = "Single process (non-MPI) - one device serving"
+    mode_str = (f"MPI broker - {len(ranks)} rank(s)"
+                if data.get("mode") == "mpi"
+                else "Single process (non-MPI) - one device serving")
+    totals = data.get("totals", {})
+    clients = data.get("clients", [])
 
-    out += [
-        f"  {state}",
-        f"  mode      {BOLD}{mode_str}{RESET}",
-        f"  endpoint  {BOLD}{data.get('endpoint', '?')}{RESET}",
-    ]
+    out.append(f" {state}   {BOLD}{mode_str}{RESET}")
+    out.append(f" endpoint  {BOLD}{data.get('endpoint', '?')}{RESET}")
     if data.get("auth") == "open":
-        out.append(f"  password  {YELLOW}(open access - no password){RESET}")
+        out.append(f" password  {YELLOW}(open access - no password){RESET}")
     else:
-        out.append(f"  password  {BOLD}{YELLOW}{data.get('password', '?')}{RESET}")
+        out.append(f" password  {BOLD}{YELLOW}{data.get('password', '?')}{RESET}")
+    out.append(HLINE)
+
+    # Throughput: derive rates from consecutive snapshots (1 Hz polling).
+    per_user = {c.get("username", "?"): c.get("bytes", 0) for c in clients}
+    total_bytes = totals.get("bytes", 0)
+    HISTORY.append((now, total_bytes, per_user))
+    rates = []
+    user_rates = {}
+    if len(HISTORY) >= 2:
+        (t0, b0, u0), (t1, b1, u1) = HISTORY[-2], HISTORY[-1]
+        dt = max(0.001, t1 - t0)
+        rates = [max(0, (HISTORY[i][1] - HISTORY[i - 1][1]) /
+                       max(0.001, HISTORY[i][0] - HISTORY[i - 1][0]))
+                 for i in range(1, len(HISTORY))]
+        for u, b in u1.items():
+            user_rates[u] = max(0, (b - u0.get(u, 0)) / dt)
+    now_rate = rates[-1] if rates else 0
+
+    out.append(f" {BOLD}THROUGHPUT{RESET}  now {BOLD}{rate(now_rate)}{RESET}"
+               f"   total {human(total_bytes)}"
+               f"   msgs {totals.get('msgs', 0)}"
+               f"   files {totals.get('files', 0)}")
+    out.append(f" {MAGENTA}{sparkline(rates[-60:])}{RESET}"
+               f"  {DIM}(last {len(rates)}s){RESET}")
     out.append("")
 
-    out.append(f"{BOLD}Ranks{RESET}")
-    out.append(f"  {'rank':<5} {'host':<16} {'state':<8} {'updated':<10} last file")
+    out.append(f" {BOLD}CLIENTS ({len(clients)}){RESET}")
+    if clients:
+        out.append(f"   {'user':<14} {'session':<14} {'bytes':>10}"
+                   f" {'rate':>10} {'files':>6}  last")
+        for c in clients:
+            u = c.get("username", "?")
+            out.append(f"   {u:<14} {c.get('session', '-'):<14}"
+                       f" {human(c.get('bytes', 0)):>10}"
+                       f" {rate(user_rates.get(u, 0)):>10}"
+                       f" {c.get('files', 0):>6}"
+                       f"  {age_ms(c.get('last_ms', 0), now * 1000)}")
+    else:
+        out.append(f"   {DIM}(none connected){RESET}")
+    out.append("")
+
+    out.append(f" {BOLD}TRANSFER MAP{RESET}  {DIM}(share of bytes sent){RESET}")
+    if clients:
+        top = max(c.get("bytes", 0) for c in clients) or 1
+        for c in clients:
+            u = c.get("username", "?")
+            b = c.get("bytes", 0)
+            share = int(round(b / top * 100)) if top else 0
+            out.append(f"   rank0 ──> {u:<12} {GREEN}{bar(b, top):<24}{RESET}"
+                       f" {human(b):>10} {share:>3}%")
+    else:
+        out.append(f"   {DIM}(no traffic yet){RESET}")
+    out.append("")
+
+    out.append(f" {BOLD}RANKS{RESET}")
+    out.append(f"   {'rank':<5} {'host':<16} {'state':<8} {'updated':<10} last file")
     for r in ranks:
         last = r.get("last_file") or "(no update yet)"
-        if len(last) > 44:
-            last = "..." + last[-41:]
+        if len(last) > 40:
+            last = "..." + last[-37:]
         ready = f"{GREEN}ready{RESET}" if r.get("ready") else f"{YELLOW}waiting{RESET}"
-        out.append(f"  {r.get('rank', '?'):<5} {r.get('hostname', '?'):<16} "
-                   f"{ready:<17} {age(r.get('last_ts', 0), now):<10} {last}")
+        out.append(f"   {r.get('rank', '?'):<5} {r.get('hostname', '?'):<16}"
+                   f" {ready:<17} {age(r.get('last_ts', 0), now):<10} {last}")
     if not ranks:
-        out.append("  (none registered)")
-    out.append("")
-
-    clients = data.get("clients", [])
-    out.append(f"{BOLD}Connected clients ({len(clients)}){RESET}")
-    if clients:
-        for c in clients:
-            out.append(f"  {c.get('username', '?'):<20} session {c.get('session', '-')}")
-    else:
-        out.append("  (none connected)")
+        out.append(f"   {DIM}(none registered){RESET}")
     out.append("")
 
     files = data.get("files", {})
-    out.append(f"{BOLD}Files served: {files.get('count', 0)} "
-               f"({human(files.get('bytes', 0))}){RESET}")
+    out.append(f" {BOLD}FILES SERVED: {files.get('count', 0)}"
+               f" ({human(files.get('bytes', 0))}){RESET}")
     entries = files.get("entries", [])
-    for e in entries[:10]:
+    for e in entries[:8]:
         name = e.get("name", "?")
         if len(name) > 56:
             name = "..." + name[-53:]
-        out.append(f"  {name:<56} {human(e.get('size', 0)):>10}")
-    extra = files.get("count", 0) - min(len(entries), 10)
+        out.append(f"   {name:<56} {human(e.get('size', 0)):>10}")
+    extra = files.get("count", 0) - min(len(entries), 8)
     if extra > 0:
-        out.append(f"  ... and {extra} more")
-    out.append("")
-    out.append(f"pending transfers: {data.get('pending_transfers', 0)}")
+        out.append(f"   {DIM}... and {extra} more{RESET}")
+    out.append(f" {DIM}pending transfers: {data.get('pending_transfers', 0)}{RESET}")
     return out
 
 

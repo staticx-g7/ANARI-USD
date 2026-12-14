@@ -205,6 +205,7 @@ std::string ZmqBroker::GetInfiniBandIP() {
 }
 
 bool ZmqBroker::Initialize(int expectedWorkers) {
+    expected_workers_ = expectedWorkers;
     if (initialized_) return true;
 
     try {
@@ -1605,6 +1606,22 @@ bool ZmqBroker::SendToClient(const std::string& clientId, const void* data, size
         client_router_->send(identity, zmq::send_flags::sndmore);
         client_router_->send(empty, zmq::send_flags::sndmore);
         client_router_->send(payload, zmq::send_flags::none);
+
+        auto& st = client_stats_[clientId];
+        st.bytes += size;
+        st.msgs += 1;
+        st.last_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        if (size >= 8) {
+            uint32_t magic = 0, type = 0;
+            memcpy(&magic, data, 4);
+            memcpy(&type, static_cast<const uint8_t*>(data) + 4, 4);
+            if (magic == USD_FILE_MAGIC &&
+                type == static_cast<uint32_t>(ZmqMessageType::RESP_FILE_COMPLETE)) {
+                st.files += 1;
+            }
+        }
         return true;
     } catch (const zmq::error_t& e) {
         std::cerr << "[Rank 0 MPI Broker] Send to client error: " << e.what() << std::endl;
@@ -1690,14 +1707,14 @@ void ZmqBroker::MaybeWriteStatusFile() {
 
     auto lastUpdates = GetDiffCaptureStatus().LastUpdates();
 
+    // Runtime topology, not the compile flag: ANARI_USD_ENABLE_MPI is always
+    // defined (the broker is MPI-capable in every build); only a broker that
+    // actually expects workers runs as an MPI rank-0.
+    const bool mpiMode = expected_workers_ > 0;
+
     std::ostringstream js;
     js << "{\"ts\":" << epochSec
-       << ",\"mode\":\""
-#ifdef ANARI_USD_ENABLE_MPI
-       << "mpi"
-#else
-       << "non-mpi"
-#endif
+       << ",\"mode\":\"" << (mpiMode ? "mpi" : "non-mpi")
        << "\",\"host\":\"" << JsonEscape(broker_ip_)
        << "\",\"client_port\":" << client_port_
        << ",\"worker_port\":" << worker_port_
@@ -1724,6 +1741,7 @@ void ZmqBroker::MaybeWriteStatusFile() {
     }
     js << "]";
 
+    uint64_t totalBytes = 0, totalMsgs = 0, totalFiles = 0;
     js << ",\"clients\":[";
     first = true;
     for (const auto& id : authenticated_clients_) {
@@ -1731,11 +1749,25 @@ void ZmqBroker::MaybeWriteStatusFile() {
         first = false;
         auto u = client_users_.find(id);
         auto s = client_sessions_.find(id);
+        const auto st = client_stats_.find(id);
+        const uint64_t bytes = st != client_stats_.end() ? st->second.bytes : 0;
+        const uint64_t msgs = st != client_stats_.end() ? st->second.msgs : 0;
+        const uint64_t files = st != client_stats_.end() ? st->second.files : 0;
+        const uint64_t lastMs = st != client_stats_.end() ? st->second.last_ms : 0;
+        totalBytes += bytes;
+        totalMsgs += msgs;
+        totalFiles += files;
         js << "{\"username\":\"" << JsonEscape(u != client_users_.end() ? u->second : "anonymous")
            << "\",\"session\":\"" << JsonEscape(s != client_sessions_.end() ? s->second : "")
-           << "\"}";
+           << "\",\"bytes\":" << bytes
+           << ",\"msgs\":" << msgs
+           << ",\"files\":" << files
+           << ",\"last_ms\":" << lastMs
+           << "}";
     }
-    js << "]";
+    js << "],\"totals\":{\"bytes\":" << totalBytes
+       << ",\"msgs\":" << totalMsgs
+       << ",\"files\":" << totalFiles << "}";
 
     std::ostringstream fjs;
     fjs << ",\"files\":{\"count\":0,\"bytes\":0,\"entries\":[]}";

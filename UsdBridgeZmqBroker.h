@@ -132,6 +132,16 @@ private:
     };
     std::map<std::string, PendingAuth> pending_auth_;
 
+    // Cumulative per-client traffic, for the optional status dashboard.
+    struct ClientStats {
+        uint64_t bytes = 0;
+        uint64_t msgs = 0;
+        uint64_t files = 0;
+        uint64_t last_ms = 0;
+    };
+    std::map<std::string, ClientStats> client_stats_;
+    int expected_workers_ = 0;  // runtime topology: 0 = single process
+
     struct BroadcastState {
         int pending = 0;
         std::chrono::steady_clock::time_point created;
